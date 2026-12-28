@@ -1,0 +1,128 @@
+<!DOCTYPE html><meta charset="utf-8"><title>Silk Board tests</title><pre id="out">running</pre>
+<script src="data.js"></script><script src="engine.js"></script><script src="bots.js"></script>
+<script>
+// Open this page to check the rules: fixed scenarios, whole computer-only games, then random play.
+// Add #scenes, #n2, #n3, #n4, #n6, #opts or #random to run one part on its own.
+{
+const part = location.hash.slice(1), on = p => !part || part === p;
+const { TILES, SETS } = SB, out = [], t0 = performance.now();
+let bad = 0;
+const ok = (c, m) => { if (!c) { bad++; if (bad < 25) out.push('FAIL ' + m); } };
+const mk = (n, opts, seed = 1) => SB.newGame({ players: [...Array(n)].map((_, i) => ({ name: 'P' + i, bot: true, token: 'auto', color: 'red' })), opts, seed });
+const act = (s, a) => SB.act(s, { p: SB.actor(s), ...a }).s;
+const at = n => TILES.findIndex(t => t.name === n);
+function sound(s, m) {
+  for (const p of s.players) { ok(p.cash >= 0 && Number.isInteger(p.cash), m + ' cash ' + p.cash); ok(p.passes >= 0, m + ' passes'); ok(!p.out || !SB.owned(s, p.id).length, m + ' ghost owner'); }
+  for (const k in s.own) { const w = s.own[k];
+    ok(w.o !== null || (!w.h && !w.m), m + ' unowned with state');
+    if (w.h) { ok(SB.hasSet(s, w.o, +k), m + ' house without set'); ok(SETS[k].every(j => !s.own[j].m && Math.abs(s.own[j].h - w.h) <= 1), m + ' uneven or mortgaged'); } }
+}
+
+// Scenarios
+if (on('scenes')) {
+  ok(TILES.length === 40, '40 tiles'); ok(TILES.filter(t => t.type === 'area').length === 22, '22 areas');
+  let s = mk(3); s.turn = 0; const [ind, kor, mg] = SETS[at('Indiranagar')];
+  s.own[ind].o = 1; ok(SB.rent(s, ind) === 30000, 'bare rent');
+  s.own[kor].o = s.own[mg].o = 1; ok(SB.rent(s, ind) === 60000, 'set doubles rent');
+  s.own[ind].m = true; ok(SB.rent(s, ind) === 0, 'no rent when mortgaged'); s.own[ind].m = false;
+  s.turn = 1; ok(SB.why(s, { t: 'build', i: ind, p: 1 }) === null, 'can build'); s = act(s, { t: 'build', i: ind });
+  ok(s.players[1].cash === 1500000 - SB.buildCost(ind), 'build cost'); ok(!!SB.why(s, { t: 'build', i: ind, p: 1 }), 'must build evenly');
+  ok(!!SB.why(s, { t: 'mortgage', i: kor, p: 1 }), 'no mortgage with buildings'); ok(!!SB.why(s, { t: 'roll', p: 2 }), 'wrong player refused');
+
+  // Going back 3, salary, debt, bankruptcy to a creditor
+  s = mk(2); s.turn = 0; s.players[0].pos = 36; s.phase = 'card'; s.card = { deck: 'namma', i: 0 }; s = act(s, { t: 'card' });
+  ok(s.players[0].pos === 0 && s.players[0].cash === 1600000, 'to Majestic pays salary once'); ok(s.phase === 'end', 'then turn can end');
+  s = mk(2); s.turn = 0; const lav = at('Lavelle Road'); s.own[lav].o = 1; s.own[at('Sadashivanagar')].o = 1; s.own[at('Anekal')].o = 0;
+  s.players[0].cash = 20000; s.phase = 'card'; s.card = { deck: 'namma', i: 2 }; s = act(s, { t: 'card' });
+  ok(s.debts.length === 1 && s.debts[0].amt === 80000, 'debt raised'); ok(!!SB.why(s, { t: 'pay', p: 0 }), 'cannot pay yet');
+  s = act(s, { t: 'bankrupt' }); ok(s.phase === 'over' && s.winner === 1 && s.own[at('Anekal')].o === 1 && s.players[1].cash === 1520000, 'creditor takes all');
+
+  // Jam: third failed roll forces the fine and still moves
+  for (let seed = 1, seen = 0; seen < 5 && seed < 200; seed++) {
+    s = mk(2, {}, seed); s.turn = 0; s.players[0].pos = SB.JAM; s.players[0].jam = 3; s.players[0].cash = 30000; s.own[1].o = 0;
+    s = act(s, { t: 'roll' }); if (s.dice[0] === s.dice[1]) continue; seen++;
+    ok(s.debts[0]?.amt === 50000 && s.pendingMove > 0, 'fine owed first'); s = act(s, { t: 'mortgage', i: 1 }); s = act(s, { t: 'pay' });
+    const p = s.players[0]; ok(!p.jam && (p.pos === SB.JAM + s.dice[0] + s.dice[1] || s.card), 'then moves');
+  }
+  // Auction: starts with next player, winner pays the bid
+  s = mk(3); s.turn = 0; s.players[0].pos = lav; s.phase = 'buy'; s = act(s, { t: 'skip' }); ok(SB.actor(s) === 1, 'next player opens');
+  s = act(s, { t: 'bid', amt: 10000 }); s = act(s, { t: 'fold' }); s = act(s, { t: 'bid', amt: 90000 }); s = act(s, { t: 'fold' });
+  ok(s.own[lav].o === 0 && s.players[0].cash === 1410000 && !s.auction && s.phase === 'end', 'auction result');
+  s = mk(2); s.turn = 0; s.players[0].pos = lav; s.phase = 'buy'; s = act(act(act(s, { t: 'skip' }), { t: 'fold' }), { t: 'fold' }); ok(s.own[lav].o === null && s.phase === 'end', 'unsold');
+  // Trade
+  s = mk(2); s.turn = 0; s.own[1].o = 0; s.own[3].o = 1;
+  s = act(s, { t: 'offer', to: 1, give: { cash: 100000, props: [1], passes: 0 }, get: { cash: 0, props: [3], passes: 0 } }); ok(SB.actor(s) === 1, 'other side decides');
+  s = act(s, { t: 'accept' }); ok(s.own[1].o === 1 && s.own[3].o === 0 && s.players[1].cash === 1600000 && SB.actor(s) === 0, 'trade swaps');
+  // Birthday-style card with a player who cannot pay
+  s = mk(3); s.turn = 0; s.players[1].cash = 5000; s.phase = 'card'; s.card = { deck: 'gamba', i: 3 }; s = act(s, { t: 'card' }); ok(SB.actor(s) === 1 && s.debts.length === 1, 'other player owes');
+  s = act(s, { t: 'bankrupt' }); ok(s.players[1].out && SB.actor(s) === 0 && s.phase === 'end' && s.players[0].cash === 1515000, 'turn carries on');
+}
+out.push('scenarios done, failures ' + bad);
+
+// Every card's words match what it does
+for (const d in SB.DECKS) for (const c of SB.DECKS[d].cards) {
+  const said = (c.text.match(/₹[\d,]+/g) || []).join(), does = [c.cash, c.each, ...(c.repairs || [])].filter(Boolean).map(SB.money).join().replace(/−/g, '');
+  ok(said === does, `card says ${said || 'nothing'} but does ${does || 'nothing'}: ${c.text}`);
+}
+
+{ // Saves from version 1 still load, once
+  const s = mk(2); s.v = 1; s.players[0].cash = 700; s.opts.startCash = 1500; s.decks.swalpa = s.decks.gamba; delete s.decks.gamba; s.card = { deck: 'swalpa', i: 1 };
+  const u = SB.upgrade(s); ok(u.players[0].cash === 700000 && u.card.deck === 'gamba' && u.decks.gamba && SB.upgrade(u).players[0].cash === 700000, 'old saves convert');
+}
+
+{ // The Gamba bet: optional, once, pays what it says, and leaves the card alone
+  const table = (cash, opts) => { const s = mk(2, opts, 5); s.turn = 0; s.players[0].cash = cash; s.phase = 'card'; s.card = { deck: 'gamba', i: 4 }; return s; };
+  const bet = (pick, stake) => ({ t: 'bet', pick, stake, p: 0 }), tally = { low: 0, seven: 0, high: 0 }, rolls = 6000;
+  let s = table(500000);
+  for (const [pick, stake, why] of [['low', 510000, 'over cash'], ['low', 0, 'zero'], ['low', -10000, 'negative'], ['low', 10000.5, 'fraction'], ['odd', 10000, 'unknown pick'], ['toString', 10000, 'inherited pick']]) ok(SB.why(s, bet(pick, stake)), 'refuses ' + why);
+  ok(SB.why(table(500000, { betting: false }), bet('low', 10000)), 'refused when switched off');
+  { const n = table(500000); n.card = { deck: 'namma', i: 0 }; ok(SB.why(n, bet('low', 10000)), 'refused on the other deck'); }
+  for (const pick in tally) for (let k = 0; k < rolls; k++) {
+    s = table(500000); s.rng = k * 7919 + 11; const r = SB.act(s, bet(pick, 100000)).s, b = r.card.bet, n = b.d[0] + b.d[1];
+    const won = pick === 'low' ? n < 7 : pick === 'high' ? n > 7 : n === 7; tally[pick] += won;
+    ok(r.players[0].cash === (won ? 500000 + 100000 * (pick === 'seven' ? 4 : 1) : 400000), 'payout ' + pick);
+    if (!k) { ok(SB.why(r, bet('low', 10000)), 'one bet only'); ok(act(r, { t: 'card' }).players[0].cash === r.players[0].cash + 25000, 'card still pays'); }
+  }
+  ok(Math.abs(tally.low / rolls - 15 / 36) < .03 && Math.abs(tally.high / rolls - 15 / 36) < .03 && Math.abs(tally.seven / rolls - 6 / 36) < .03, 'fair dice ' + JSON.stringify(tally));
+  ok(act(table(500000), { t: 'card' }).players[0].cash === 525000, 'betting is optional');
+}
+
+// Whole games
+const run = (n, opts, games) => {
+  const len = [], wins = Array(n).fill(0), first = []; let stuck = 0, deals = 0, offers = 0;
+  for (let g = 0; g < games; g++) {
+    let s = mk(n, opts, g * 7919 + 3), k = 0;
+    while (s.phase !== 'over' && k++ < 20000) {
+      let r; try { r = SB.act(s, SB.bot(s)); } catch (e) { ok(false, `n${n} g${g} ${e.message} ${JSON.stringify(SB.bot(s))}`); break; }
+      s = r.s; for (const e of r.ev) { deals += e.t === 'deal'; offers += e.t === 'offer'; } sound(s, `n${n} g${g}`);
+      if (s.round > 400) break;
+    }
+    if (s.phase !== 'over') stuck++; else { len.push(s.round); wins[(s.winner - s.first + n) % n]++; }
+  }
+  len.sort((a, b) => a - b);
+  out.push(`${n}p ${JSON.stringify(opts)}: ${games} games, unfinished ${stuck}, rounds median ${len[len.length >> 1]}, p90 ${len[Math.floor(len.length * .9)]}, max ${len.at(-1)}, wins by seat ${wins}, offers/game ${(offers / games).toFixed(1)}, deals/game ${(deals / games).toFixed(1)}`);
+};
+for (const n of [2, 3, 4, 6]) if (on('n' + n)) run(n, {}, 40);
+if (on('opts')) { run(4, { jackpot: true }, 40); run(4, { auctions: false }, 40); run(4, { rounds: 20 }, 40); }
+
+// Random play: any legal action, to reach states the computer players avoid
+if (on('random')) {
+  let steps = 0, over = 0;
+  for (let g = 0; g < 30; g++) {
+    let s = mk(2 + g % 5, {}, g + 99);
+    for (let k = 0; k < 500 && s.phase !== 'over'; k++) {
+      const p = SB.actor(s), R = n => Math.floor(Math.random() * n), i = R(40), to = R(s.players.length), pick = id => SB.owned(s, id).filter(() => Math.random() < .3);
+      const list = [{ t: 'roll' }, { t: 'fine' }, { t: 'pass' }, { t: 'buy' }, { t: 'skip' }, { t: 'fold' }, { t: 'card' }, { t: 'bet', pick: ['low', 'seven', 'high'][R(3)], stake: 10000 * (1 + R(60)) }, { t: 'pay' }, { t: 'end' }, { t: 'accept' }, { t: 'decline' }, { t: 'build', i }, { t: 'sell', i }, { t: 'mortgage', i }, { t: 'redeem', i },
+        { t: 'bid', amt: (s.auction?.bid || 0) + 10000 * (1 + R(9)) }, { t: 'offer', to, give: { cash: R(50) * 1000, props: pick(p), passes: 0 }, get: { cash: R(50) * 1000, props: pick(to), passes: 0 } }].filter(a => !SB.why(s, { ...a, p }));
+      if (!list.length || Math.random() < .02) list.push({ t: 'bankrupt' });
+      const a = { ...list[R(list.length)], p }; if (SB.why(s, a)) { ok(list.length > 1, 'no way forward ' + s.phase); continue; }
+      s = SB.act(s, a).s; steps++; sound(s, 'random ' + a.t);
+    }
+    over += s.phase === 'over';
+  }
+  out.push(`random play: ${steps} steps, ${over} of 30 games finished`);
+}
+out.push(bad ? `${bad} FAILURES` : 'ALL PASSED', Math.round(performance.now() - t0) + ' ms');
+document.getElementById('out').textContent = out.join('\n');
+}
+</script>

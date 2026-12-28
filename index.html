@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Silk Board</title>
+<meta name="claude:search" content="Silk Board is a Monopoly-style property trading board game set in Bangalore. Two to six players share one screen, with computer opponents, and roll dice, buy areas from Attibele to Lavelle Road, collect rent, auction, trade and build houses and apartments. It shows a square board around an illustrated Vidhana Soudha with pink trees, on deep green.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anek+Kannada:wdth,wght@75..125,400..800&family=Baloo+Tamma+2:wght@600..800&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="setup"></main>
+<main id="game" hidden>
+  <section class="stage"><div class="wrap">
+    <div id="board" class="board"></div>
+    <div id="panel" class="panel" aria-live="polite"></div>
+  </div></section>
+  <aside>
+    <header><h1>Silk Board</h1><nav id="tools"></nav></header>
+    <div id="players"></div>
+    <h2 id="logtitle">What happened</h2>
+    <ol id="log"></ol>
+  </aside>
+</main>
+<dialog id="dlg"></dialog>
+<div id="toast" role="status"></div>
+<script src="data.js"></script>
+<script src="engine.js"></script>
+<script src="bots.js"></script>
+<script src="art.js"></script>
+<script src="tokens3d.js"></script>
+<script src="ui.js"></script>
+</body>
+</html>
