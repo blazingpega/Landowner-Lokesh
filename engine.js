@@ -1,7 +1,7 @@
 // The rules. No screen code here: a game is one plain JSON object, and the only way
 // to change it is SB.act(state, action), which returns { s: newState, ev: events }.
 // An illegal action throws an Error with a message fit to show the player.
-// Online play can later run this same file on a server.
+// Online, only the host's copy decides.
 {
   const { TILES, DECKS, GROUPS, RULES, BETS, money } = SB;
   const N = TILES.length, JAM = TILES.findIndex(t => t.type === 'jail');

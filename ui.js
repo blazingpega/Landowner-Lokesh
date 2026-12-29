@@ -10,7 +10,9 @@
     set(k, v) { try { v === null ? localStorage.removeItem('silkboard.' + k) : localStorage.setItem('silkboard.' + k, JSON.stringify(v)); } catch { /* private window: play on without saving */ } },
   };
 
-  let G = null;            // the current game state
+  let G = null;            // the game state on screen
+  let A = null;            // the true state. Online, it can be a few moves ahead of the screen; guests have no use for it
+  let seq = 0, queue = [], drawing = false; // moves waiting to be played on screen
   let run = 0;             // goes up when a game starts or stops, so old animations give up
   let busy = false, timer = 0, spin = 0, refresh = null;
   const at = [];           // where each pawn is drawn, which lags G.pos during a move
@@ -55,28 +57,34 @@
   let opts = store.get('opts', { startCash: RULES.startCash, rounds: 0, auctions: true, jackpot: false, betting: true });
   if (opts.startCash < 10000) opts.startCash *= RULES.unit; // remembered from version 1
 
+  const optsHtml = opts => { const sel = (v, o) => v === o ? ' selected' : ''; return `<div class="opts">
+          <label>Game length<select id="oRounds"><option value="0"${sel(opts.rounds, 0)}>Until one player is left</option><option value="15"${sel(opts.rounds, 15)}>15 rounds, richest wins</option><option value="30"${sel(opts.rounds, 30)}>30 rounds, richest wins</option></select></label>
+          <label>Starting cash<select id="oCash">${[1000000, 1500000, 2000000].map(v => `<option value="${v}"${sel(opts.startCash, v)}>${money(v)}</option>`).join('')}</select></label>
+          <label class="check"><input type="checkbox" id="oAuction"${opts.auctions ? ' checked' : ''}>Auction areas nobody buys</label>
+          <label class="check"><input type="checkbox" id="oJackpot"${opts.jackpot ? ' checked' : ''}>Cubbon Park pays out taxes and fines</label>
+          <label class="check"><input type="checkbox" id="oBet"${opts.betting !== false ? ' checked' : ''}>Betting on Gamba squares</label>
+        </div>`; };
+  // Forget the game on screen, with everything it was in the middle of
+  function halt() { run++; busy = drawing = false; queue = []; clearTimeout(timer); G = A = null; if (dlg.open) close(); }
   function setup() {
-    run++; busy = false; clearTimeout(timer); G = null;
+    halt(); document.title = 'Silk Board';
     $('game').hidden = true; $('setup').hidden = false;
-    const saved = SB.upgrade(store.get('game', null)), sel = (v, o) => v === o ? ' selected' : '';
+    const saved = SB.upgrade(store.get('game', null)), room = store.get('room', null), joined = store.get('joined', null);
     $('setup').innerHTML = `
-      <section class="poster">${art.scene()}<div><h1>Silk Board</h1><p>Buy up Bangalore from Attibele to Lavelle Road, and try not to get stuck in the jam.</p></div></section>
+      ${poster()}
       <form class="form" id="form">
         ${saved ? `<button type="button" class="btn go" data-u="resume">Resume your game (round ${saved.round})</button>` : ''}
-        <h2>Who is playing?</h2>
+        <div class="online"><h2>Play online</h2><p>Friends join from their own phone or computer.</p><div class="acts">
+          <button type="button" class="btn" data-u="newroom">Host a game</button><button type="button" class="btn" data-u="tojoin">Join with a code</button>
+          ${room ? `<button type="button" class="btn go" data-u="reopen">Reopen room ${esc(room.code)}</button>` : ''}${joined ? `<button type="button" class="btn go" data-u="rejoin">Rejoin room ${esc(joined.code)}</button>` : ''}</div></div>
+        <h2>Play on this screen</h2>
         <div class="rows">${seats.map((p, i) => `<div class="row">
           <button type="button" class="face" style="background:${COLORS[i]}" data-u="token" data-i="${i}" aria-label="Change token for ${esc(p.name)}: ${TOKENS[p.tok].name}" title="${TOKENS[p.tok].name}. Click to change.">${art.token(TOKENS[p.tok].id)}</button>
           <input id="name${i}" data-name="${i}" value="${esc(p.name)}" maxlength="18" aria-label="Name of player ${i + 1}">
           <button type="button" class="kind" aria-pressed="${!p.bot}" data-u="kind" data-i="${i}">${p.bot ? 'Computer' : 'Person'}</button>
           <button type="button" class="drop" data-u="drop" data-i="${i}" aria-label="Remove ${esc(p.name)}" ${seats.length <= 2 ? 'disabled style="visibility:hidden"' : ''}>×</button></div>`).join('')}</div>
         ${seats.length < 6 ? '<div class="acts"><button type="button" class="btn small" data-u="addbot">Add computer</button><button type="button" class="btn small" data-u="addman">Add person</button></div>' : ''}
-        <div class="opts">
-          <label>Game length<select id="oRounds"><option value="0"${sel(opts.rounds, 0)}>Until one player is left</option><option value="15"${sel(opts.rounds, 15)}>15 rounds, richest wins</option><option value="30"${sel(opts.rounds, 30)}>30 rounds, richest wins</option></select></label>
-          <label>Starting cash<select id="oCash">${[1000000, 1500000, 2000000].map(v => `<option value="${v}"${sel(opts.startCash, v)}>${money(v)}</option>`).join('')}</select></label>
-          <label class="check"><input type="checkbox" id="oAuction"${opts.auctions ? ' checked' : ''}>Auction areas nobody buys</label>
-          <label class="check"><input type="checkbox" id="oJackpot"${opts.jackpot ? ' checked' : ''}>Cubbon Park pays out taxes and fines</label>
-          <label class="check"><input type="checkbox" id="oBet"${opts.betting !== false ? ' checked' : ''}>Betting on Gamba squares</label>
-        </div>
+        ${optsHtml(opts)}
         <div class="acts"><button class="btn${saved ? '' : ' go'}" id="start">Start ${saved ? 'a new' : 'the'} game</button><button type="button" class="btn" data-u="rules">How to play</button></div>
       </form>`;
   }
@@ -90,11 +98,123 @@
     seats.push({ name, bot, tok: freeTok() }); keepOpts(); setup();
   }
 
+  /* ---------- Online: rooms, invites and the lobby ---------- */
+  // net is null for a game on one screen. me is this player's number.
+  let net = null, lob = null;
+  const yours = () => !net || net.me === SB.actor(G);
+  const tab = { get() { try { return sessionStorage.getItem('silkboard.tab'); } catch { return null; } }, set(v) { try { v ? sessionStorage.setItem('silkboard.tab', v) : sessionStorage.removeItem('silkboard.tab'); } catch { /* private window */ } } };
+  const hashCode = () => SB.net.codeOf(/^#join=(.+)/.exec(location.hash)?.[1] || '');
+  const setHash = h => { try { history.replaceState(null, '', location.pathname + location.search + h); } catch { /* not allowed here */ } };
+  const invite = () => location.href.split('#')[0] + '#join=' + net.room.code;
+  const isPublic = location.protocol === 'https:';
+  const poster = () => `<section class="poster">${art.scene()}<div><h1>Silk Board</h1><p>Buy up Bangalore from Attibele to Lavelle Road, and try not to get stuck in the jam.</p></div></section>`;
+
+  function hostRoom(room) {
+    leaveNet(); setHash(''); tab.set('host');
+    net = { guest: false, me: 0, on: [], link: 'opening', room };
+    net.x = SB.net.host(room, {
+      save: r => store.set('room', r),
+      link(state, why) { net.link = state; net.why = why; G ? drawNet() : lobby(); },
+      lobby: () => { if (!G) lobby(); },
+      who(on) { net.on = on; if (G) { drawPlayers(); if (!busy) drawPanel(); } },
+      act(p, a) { return A.players[p].bot ? 'The computer is playing for you.' : move(a, p); },
+      back: takeBack,
+    });
+    net.on = net.x.online();
+    seq = room.n;
+    if (room.game) { room.game = SB.upgrade(room.game); open(room.game); } else lobby();
+  }
+  function newRoom() {
+    keepOpts();
+    const mine = seats.find(p => !p.bot);
+    hostRoom({ code: SB.net.random(6), fresh: true, n: 0, game: null, opts, seats: [{ kind: 'host', name: store.get('me', null) || (mine && !/^Player \d$/.test(mine.name) ? mine.name : 'Host'), tok: mine?.tok ?? 0 }] });
+    net.x.lobby();
+  }
+  function joinRoom(who, patient) {
+    leaveNet(); halt(); store.set('me', who.name); setHash('#join=' + who.code); tab.set('guest');
+    net = { guest: true, me: -1, on: [], link: 'joining', room: { code: who.code, seats: [] } };
+    lobby();
+    const kept = () => store.set('joined', who), x = SB.net.join(who, patient, {
+      link(state, why) { net.link = state; net.why = why; if (G) { drawNet(); if (!busy) drawPanel(); } else lobby(); },
+      end(msg, over) { net.x?.drop(); net = null; if (over) store.set('joined', null); tab.set(null); setHash(''); setup(); joinForm(who.code, msg); },
+      lobby(m) { net.me = m.me; net.room.seats = m.seats; net.room.opts = m.opts; kept(); if (G) halt(); lobby(); },
+      state(m) { kept(); net.me = m.me; net.on = m.on; seq = m.n; if (dlg.open) close(); open(m.s); },
+      play(m) { queue.push(m); drain(); },
+      who(m) { net.on = m.on; if (G) { drawPlayers(); if (!busy) drawPanel(); } },
+      no(m) { toast(m.msg); },
+    });
+    if (net) net.x = x;
+  }
+  function leaveNet(msg) {
+    if (!net) return;
+    net.x?.leave(msg); net = null; tab.set(null); setHash(''); drawNet();
+  }
+  // Give a seat back to its player after the computer looked after it
+  function takeBack(p) { if (A?.players[p]?.handed && !A.players[p].out) amend(s => { s.players[p].bot = s.players[p].handed = false; s.log.push({ p, text: 'is back in the game' }); }); }
+
+  function joinForm(code = '', msg = '') {
+    halt(); $('game').hidden = true; $('setup').hidden = false;
+    $('setup').innerHTML = `${poster()}<form class="form" id="joinform"><h2>Join a friend's game</h2>
+      ${msg ? `<p class="note bad" role="alert">${esc(msg)}</p>` : ''}
+      <label class="field">Your name<input id="jname" maxlength="18" value="${esc(store.get('me', ''))}" autocomplete="nickname" required></label>
+      <label class="field">Room code<input id="jcode" class="code" maxlength="8" value="${esc(code)}" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>
+      <div class="acts"><button class="btn go">Join</button><button type="button" class="btn" data-u="tosetup">Back</button></div></form>`;
+    $(code && $('jname').value ? 'jcode' : 'jname').focus();
+  }
+
+  function lobby() {
+    const had = document.activeElement, keep = had?.id && $('setup').contains(had) ? { id: had.id, a: had.selectionStart } : null;
+    const r = net.room, own = !net.guest, list = own ? r.seats.map((s, i) => ({ ...s, on: net.x ? net.x.online()[i] : true })) : r.seats;
+    $('game').hidden = true; $('setup').hidden = false;
+    const state = { opening: 'Opening the room…', joining: 'Connecting to the host…', lost: `${net.why || 'The link to the host dropped.'} Trying again…`, failed: `${net.why} Trying again…` }[net.link];
+    const o = r.opts, waitingFor = net.guest && !list.length;
+    $('setup').innerHTML = `${poster()}<form class="form" id="lobby">
+      <h2>${own ? 'Your online room' : waitingFor ? 'Joining room ' + esc(r.code) : `${esc(list[0].name)}'s room`}</h2>
+      ${state ? `<p class="note" role="status">${esc(state)}</p>` : ''}
+      ${own ? `<div class="roomcode"><div><small>Room code</small><b>${esc(r.code)}</b></div><div class="acts"><button type="button" class="btn small go" data-u="copylink">Copy invite link</button>
+        ${isPublic ? `<a class="btn small" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent('Join my Silk Board game: ' + invite())}">WhatsApp</a>` : ''}</div>
+        ${isPublic ? '' : '<p>The link only works on this computer, because the game is not running from its website. Friends can open their own copy of the game and type the code.</p>'}</div>` : ''}
+      ${list.length ? `<div class="rows">${list.map((p, i) => `<div class="row${p.on ? '' : ' off'}">
+        <button type="button" class="face" style="background:${COLORS[i]}" data-u="lobtoken" data-i="${i}" ${i === net.me || own && p.kind === 'bot' ? `aria-label="Change token for ${esc(p.name)}: ${TOKENS[p.tok]?.name}" title="Click to change"` : `disabled aria-label="${TOKENS[p.tok]?.name}"`}>${art.token(TOKENS[p.tok]?.id || 'auto')}</button>
+        ${own && i === 0 ? `<input id="hname" value="${esc(p.name)}" maxlength="18" aria-label="Your name">` : `<strong>${esc(p.name)}</strong>`}
+        <span class="tag">${i === net.me ? 'You' : p.kind === 'host' ? 'Host' : p.kind === 'bot' ? 'Computer' : p.on ? 'Ready' : 'Offline'}</span>
+        ${own && i ? `<button type="button" class="drop" data-u="lobdrop" data-i="${i}" aria-label="Remove ${esc(p.name)}">×</button>` : '<i></i>'}</div>`).join('')}</div>` : ''}
+      ${own && list.length < SB.net.MAX ? '<div class="acts"><button type="button" class="btn small" data-u="lobbot">Add computer</button></div>' : ''}
+      ${own ? optsHtml(o) : o ? `<p>${o.rounds ? `${+o.rounds} rounds, richest wins` : 'Until one player is left'}. ${money(+o.startCash)} each to start.${o.auctions ? ' Auctions on.' : ''}${o.jackpot ? ' Cubbon Park pays out.' : ''}${o.betting ? ' Gamba betting on.' : ''}</p><p>Waiting for the host to start…</p>` : ''}
+      <div class="acts">${own ? `<button class="btn go"${list.length < 2 ? ' disabled title="Wait for a friend, or add a computer player"' : ''}>Start the game</button>` : ''}<button type="button" class="btn" data-u="closeroom">${own ? 'Close the room' : 'Leave'}</button></div></form>`;
+    if (keep && $(keep.id)) { $(keep.id).focus(); try { $(keep.id).setSelectionRange(keep.a, keep.a); } catch { /* not a text box */ } }
+  }
+  function startOnline() {
+    const s = SB.newGame({ opts: net.room.opts, players: net.room.seats.map((p, i) => ({ name: p.name, bot: p.kind === 'bot', token: TOKENS[p.tok].id, color: COLORS[i] })) });
+    net.on = net.x.online(); net.x.start(s); seq = net.room.n; open(s);
+  }
+  // The strip under the title: the room, and any trouble with the link
+  function drawNet() {
+    const el = $('net'); el.hidden = !net; if (!net) return;
+    const bad = net.guest ? net.link !== 'open' : net.link === 'failed';
+    el.className = bad ? 'bad' : '';
+    el.innerHTML = bad && net.guest ? '<span>Link to the host lost. Reconnecting…</span>'
+      : `<span>Room <b>${esc(net.room.code)}</b>${bad ? '. Nobody can rejoin until your internet is back' : ''}</span>`;
+  }
+  // Added to the panel when someone's link is down, or the computer has your seat
+  function netHtml() {
+    if (!net || G.phase === 'over') return '';
+    if (net.guest && net.link !== 'open') return '<p class="note" role="status">Link to the host lost. Reconnecting…</p>';
+    const id = SB.actor(G), mine = G.players[net.me];
+    if (mine?.handed && !mine.out) return `<p>The computer is playing for you.</p><div class="acts">${ui('takeback', 'Take over again', 'go')}</div>`;
+    if (net.on[id] === false && !G.players[id].bot) return `<p class="note">${esc(G.players[id].name)} is offline. The game waits for them.</p>${net.guest ? '' : `<div class="acts"><button class="btn" data-u="tobotyes" data-i="${id}">Let the computer play for now</button></div>`}`;
+    return '';
+  }
+  function leaveAsk() {
+    show(() => dhead('Leave the game?') + `<div class="dbody"><p>${net.guest ? 'The game waits for you when it is your turn. You can come back with the same link.' : 'The game lives in your browser, so everyone waits until you reopen it from the start page.'}</p><div class="acts">
+      <button class="btn" data-u="leaveyes">Leave for now</button>${net.guest ? '' : '<button class="btn bad" data-u="endall">End it for everyone</button>'}<button class="btn go" data-u="close">Keep playing</button></div></div>`);
+  }
+
   function open(state) {
-    run++; busy = false; G = state;
+    run++; busy = drawing = false; queue = []; clearTimeout(timer); G = A = state;
     G.players.forEach((p, i) => { at[i] = p.pos; });
     $('setup').hidden = true; $('game').hidden = false;
-    drawBoard(); render(); next();
+    drawBoard(); drawNet(); render(); next();
   }
 
   /* ---------- Board ---------- */
@@ -331,8 +451,8 @@
   const setKeys = [...new Set(SETS.filter(s => s.length).map(s => s[0]))];
   function drawPlayers() {
     const who = SB.actor(G);
-    $('players').innerHTML = G.players.map(p => `<button class="pl${p.id === who && G.phase !== 'over' ? ' turn' : ''}${p.out ? ' out' : ''}" id="pl${p.id}" data-u="who" data-i="${p.id}">${face(p)}
-      <strong>${esc(p.name)}</strong><em>${p.out ? 'Bankrupt' : money(p.cash)}</em>
+    $('players').innerHTML = G.players.map(p => `<button class="pl${p.id === who && G.phase !== 'over' ? ' turn' : ''}${p.out ? ' out' : ''}${net?.on[p.id] === false ? ' off' : ''}" id="pl${p.id}" data-u="who" data-i="${p.id}">${face(p)}
+      <strong>${esc(p.name)}${net?.me === p.id ? ' <small>you</small>' : net?.on[p.id] === false && !p.bot ? ' <small>offline</small>' : ''}</strong><em>${p.out ? 'Bankrupt' : money(p.cash)}</em>
       <span class="sets">${setKeys.filter(k => SETS[k].some(j => G.own[j].o === p.id)).map(k => `<span>${SETS[k].map(j => `<i class="${G.own[j].o === p.id ? '' : 'no'}" style="--g:${groupVar(j)}"></i>`).join('')}</span>`).join('')}</span></button>`).join('');
   }
   function drawLog() {
@@ -352,7 +472,7 @@
     if (G.card.deck !== 'gamba' || G.opts.betting === false) return '';
     const b = G.card.bet;
     if (b) return `<div class="bet done ${b.win ? 'won' : 'lost'}"><b>${b.win ? `Won ${money(b.stake * BETS[b.pick].pays)}!` : `Lost ${money(b.stake)}.`}</b> Bet on ${BETS[b.pick].name.toLowerCase()}, rolled ${b.d[0]} + ${b.d[1]} = ${b.d[0] + b.d[1]}.</div>`;
-    if (me.bot || me.cash < RULES.minBet) return '';
+    if (me.bot || !yours() || me.cash < RULES.minBet) return '';
     const max = Math.floor(me.cash / RULES.minBet) * RULES.minBet;
     stake = Math.min(stake, max);
     return `<div class="bet"><div class="stake"><label for="stake">Bet too? Stake <output id="stakeout">${money(stake)}</output></label>
@@ -361,7 +481,7 @@
   }
 
   function panelHtml() {
-    const id = SB.actor(G), me = G.players[id], bot = me.bot;
+    const id = SB.actor(G), me = G.players[id], bot = me.bot || !yours(); // someone else decides, so no buttons
     const head = t => `<div class="who">${face(me)}<h2>${t}</h2></div>`, name = esc(me.name);
     const row = (...b) => bot ? '' : `<div class="acts">${b.filter(Boolean).join('')}</div>`;
     const manage = () => SB.owned(G, id).length ? ui('manage', 'Build and mortgage') : '';
@@ -370,12 +490,12 @@
     if (G.phase === 'over') {
       const rank = [...G.players].sort((a, b) => (b.id === G.winner) - (a.id === G.winner) || SB.netWorth(G, b.id) - SB.netWorth(G, a.id));
       const w = G.players[G.winner];
-      return `<div class="who">${face(w)}<h2>${esc(w.name)} wins Bangalore!</h2></div><ol class="rank">${rank.map(p => `<li><span>${esc(p.name)}</span><b>${p.out ? 'Bankrupt' : money(SB.netWorth(G, p.id))}</b></li>`).join('')}</ol><div class="acts">${ui('again', 'Play again', 'go')}${ui('quit', 'Change players')}</div>`;
+      return `<div class="who">${face(w)}<h2>${esc(w.name)} wins Bangalore!</h2></div><ol class="rank">${rank.map(p => `<li><span>${esc(p.name)}</span><b>${p.out ? 'Bankrupt' : money(SB.netWorth(G, p.id))}</b></li>`).join('')}</ol>${net?.guest ? '<p>Waiting for the host to start another game.</p>' : `<div class="acts">${ui('again', 'Play again', 'go')}${ui(net ? 'tolobby' : 'quit', net ? 'Back to the lobby' : 'Change players')}</div>`}`;
     }
     if (G.trade) {
       const o = G.trade, from = esc(G.players[o.from].name);
       return `${head(`${name}, a deal from ${from}`)}<div class="swap"><div><b>You get</b><ul>${sideList(o.give)}</ul></div><div><b>You give</b><ul>${sideList(o.get)}</ul></div></div>
-        ${bot ? `<p>${name} is thinking it over…</p>` : row(btn({ t: 'accept' }, 'Accept', 'go', SB.why(G, { t: 'accept', p: id })), btn({ t: 'decline' }, 'No thanks'))}`;
+        ${bot ? `<p>“You” is ${name}, who is thinking it over…</p>` : row(btn({ t: 'accept' }, 'Accept', 'go', SB.why(G, { t: 'accept', p: id })), btn({ t: 'decline' }, 'No thanks'))}`;
     }
     if (G.auction) {
       const u = G.auction, t = TILES[u.i], min = u.bid + RULES.auctionStep;
@@ -385,7 +505,7 @@
     }
     if (G.debts.length) {
       const d = G.debts[0], short = d.amt - me.cash, can = SB.raisable(G, id);
-      return `${head(`${name} owes ${money(d.amt)}`)}<p>${d.to === null ? 'To the bank.' : `To ${esc(G.players[d.to].name)}.`} ${short > 0 ? `You have ${money(me.cash)}, so raise ${money(short)} more. ${can < d.amt ? 'Selling everything would not cover it, though a trade might.' : ''}` : 'You have enough to pay now.'}</p>
+      return `${head(`${name} owes ${money(d.amt)}`)}<p>${d.to === null ? 'To the bank.' : `To ${esc(G.players[d.to].name)}.`} ${bot ? '' : short > 0 ? `You have ${money(me.cash)}, so raise ${money(short)} more. ${can < d.amt ? 'Selling everything would not cover it, though a trade might.' : ''}` : 'You have enough to pay now.'}</p>
         ${row(btn({ t: 'pay' }, `Pay ${money(d.amt)}`, 'go', short > 0 ? 'Not enough cash yet' : null), SB.owned(G, id).length && ui('manage', 'Sell or mortgage'), trade(), ui('bust', 'Go bankrupt', 'bad'))}`;
     }
     if (G.phase === 'card') {
@@ -406,9 +526,14 @@
     return `${head(bot ? `${name} is wrapping up` : `Anything else, ${name}?`)}${row(btn({ t: 'end' }, 'End turn', 'go'), manage(), trade())}`;
   }
   function drawPanel() {
-    let html = panelHtml();
-    if (G.phase !== 'over' && !G.players.some(p => !p.bot && !p.out)) html += `<div class="acts">${ui('skipend', 'Skip to the result')}</div>`;
+    let html = panelHtml() + netHtml();
+    if (!net?.guest && G.phase !== 'over' && !G.players.some(p => !p.bot && !p.out)) html += `<div class="acts">${ui('skipend', 'Skip to the result')}</div>`;
     $('panel').innerHTML = html;
+    if (net) { // others may be on another tab while they wait
+      const now = G.phase !== 'over' && yours() && !G.players[net.me].bot;
+      if (now && !net.now) { tone(784, .12, 'sine', .1); tone(1047, .2, 'sine', .1, .1); }
+      net.now = now; document.title = now ? 'Your turn! Silk Board' : 'Silk Board';
+    }
   }
 
   function render() { drawTiles(); placePawns(); drawPlayers(); drawLog(); drawPanel(); if (refresh) refresh(); }
@@ -459,48 +584,75 @@
     }
   }
 
-  async function go(a) {
-    if (busy || !G) return;
+  // A click. Guests send theirs to the host, whose copy of the rules decides
+  function go(a) {
+    if (busy || !G || !yours()) return;
+    if (net?.guest) {
+      if (net.link !== 'open') return toast('Reconnecting to the host. Try again in a moment.');
+      busy = true; lock(); net.x.send({ t: 'act', a, n: seq }); return;
+    }
+    const no = move(a); if (no) toast(no);
+  }
+  const lock = () => $('panel').querySelectorAll('button, input').forEach(b => { b.disabled = true; });
+  // Make a move in the true game. Returns why not, or null once it is done
+  function move(a, p = SB.actor(A)) {
     let r;
-    try { r = SB.act(G, { ...a, p: SB.actor(G) }); } catch (e) { toast(e.message); return; }
-    const mine = run;
-    busy = true; clearTimeout(timer);
-    store.set('game', r.s.phase === 'over' ? null : r.s);
-    $('panel').querySelectorAll('button, input').forEach(b => { b.disabled = true; });
-    if (a.t === 'bet') $('panel').querySelector('.bet')?.remove(); // clear the view of the dice
-    await play(r.ev, mine);
-    if (run !== mine) return;
-    G = r.s; busy = false;
-    G.players.forEach((p, i) => { at[i] = p.pos; });
-    const built = r.ev.filter(e => e.t === 'build').map(e => e.i);
-    if (built.some(i => G.own[i].h === 5) && dlg.open) close(); // clear the view of the new tower
-    render(); next();
-    built.forEach(raise);
-    // The new owner's token drops onto the square
-    if (!calm) for (const e of r.ev) if (e.t === 'buy') $('t' + e.i).querySelector('.tok')?.animate([{ transform: 'scale(3)', opacity: 0 }, { transform: 'scale(.85)', opacity: 1, offset: .7 }, { transform: 'none' }], { duration: 450, easing: 'ease-out' });
+    try { r = SB.act(A, { ...a, p }); } catch (e) { return e.message; }
+    commit(r.s, r.ev, a.t === 'bet'); return null;
+  }
+  function commit(s, ev = [], bet = false) {
+    clearTimeout(timer); A = s;
+    const item = { s, ev, bet, n: ++seq };
+    if (net) net.x.play(item); else store.set('game', s.phase === 'over' ? null : s);
+    queue.push(item); drain();
+  }
+  // Change something outside the rules, such as who plays a seat
+  function amend(change) { const s = JSON.parse(JSON.stringify(A)); change(s); commit(s); }
+
+  // Play the waiting moves on screen, one after another
+  async function drain() {
+    if (drawing || !G) return;
+    const mine = run; drawing = busy = true; clearTimeout(timer);
+    while (queue.length) {
+      const { s, ev, bet, n } = queue.shift(), old = G;
+      lock();
+      if (bet) $('panel').querySelector('.bet')?.remove(); // clear the view of the dice
+      if (queue.length < 4) await play(ev, mine); // too far behind: jump ahead
+      if (run !== mine) return;
+      G = s; busy = queue.length > 0; if (net?.guest) seq = n;
+      G.players.forEach((p, i) => { at[i] = p.pos; });
+      const built = ev.filter(e => e.t === 'build').map(e => e.i);
+      if (dlg.open && (built.some(i => G.own[i].h === 5) || T && (!yours() || SB.actor(old) !== SB.actor(G)))) close(); // clear the view of the new tower, or drop a trade that is out of date
+      render();
+      built.forEach(raise);
+      // The new owner's token drops onto the square
+      if (!calm) for (const e of ev) if (e.t === 'buy') $('t' + e.i).querySelector('.tok')?.animate([{ transform: 'scale(3)', opacity: 0 }, { transform: 'scale(.85)', opacity: 1, offset: .7 }, { transform: 'none' }], { duration: 450, easing: 'ease-out' });
+    }
+    drawing = false; next();
   }
   function next() {
     clearTimeout(timer);
-    if (!G || G.phase === 'over' || !G.players[SB.actor(G)].bot) return;
-    const slow = G.trade ? 1600 : G.phase === 'card' ? 2200 : G.auction ? 650 : 800;
-    timer = setTimeout(() => go(SB.bot(G)), prefs.fast ? slow * 0.4 : slow);
+    if (!G || net?.guest || A.phase === 'over' || !A.players[SB.actor(A)].bot) return;
+    const slow = A.trade ? 1600 : A.phase === 'card' ? 2200 : A.auction ? 650 : 800;
+    timer = setTimeout(() => { const no = move(SB.bot(A)); if (no) toast(no); }, prefs.fast ? slow * 0.4 : slow);
   }
 
   /* ---------- Dialogs ---------- */
   const dlg = $('dlg');
+  let T = null; // the trade being put together
   function show(draw) {
     refresh = () => { const y = dlg.scrollTop; dlg.innerHTML = draw(); dlg.scrollTop = y; };
     refresh(); if (!dlg.open) dlg.showModal();
   }
   const close = () => dlg.close();
-  dlg.addEventListener('close', () => { refresh = null; });
+  dlg.addEventListener('close', () => { refresh = null; T = null; });
   dlg.addEventListener('click', e => { if (e.target === dlg) close(); });
   const dhead = (t, g, ink) => `<div class="dhead" style="${g ? `--g:${g};--gi:${ink}` : ''}"><h2>${t}</h2><button data-u="close" aria-label="Close">×</button></div>`;
 
   const status = i => { const w = G.own[i]; return w.m ? 'Mortgaged, earns nothing' : w.h === 5 ? 'Apartment' : w.h ? `${w.h} house${w.h > 1 ? 's' : ''}` : TILES[i].type === 'util' ? 'Rent from the dice' : `Rent ${money(SB.rent(G, i))}`; };
   function propActs(i) {
     const p = SB.actor(G), b = (t, label) => btn({ t, i }, label, 'small', SB.why(G, { t, i, p })), w = G.own[i], out = [];
-    if (G.phase === 'over' || G.players[p].bot || w?.o !== p) return '';
+    if (G.phase === 'over' || G.players[p].bot || !yours() || w?.o !== p) return '';
     if (TILES[i].type === 'area' && SB.hasSet(G, p, i) && w.h < 5) out.push(b('build', `${w.h === 4 ? 'Apartment' : 'Add house'} ${money(SB.buildCost(i))}`));
     if (w.h) out.push(b('sell', `Sell for ${money(SB.buildCost(i) / 2)}`));
     else out.push(w.m ? b('redeem', `Redeem ${money(SB.redeemCost(i))}`) : b('mortgage', `Mortgage for ${money(TILES[i].price / 2)}`));
@@ -529,17 +681,16 @@
   function holdings(id) {
     show(() => {
       const p = G.players[id], list = SB.owned(G, id), turn = SB.actor(G), him = G.players[turn];
-      const deal = id !== turn && !him.bot && !p.out && canTrade();
+      const deal = id !== turn && !him.bot && yours() && !p.out && canTrade();
       return dhead(esc(p.name)) + `<div class="dbody"><p>${money(p.cash)} in cash, ${money(SB.netWorth(G, id))} in all.${p.passes ? ` Escape cards: ${p.passes}.` : ''}</p>
         ${deal ? `<div class="acts"><button class="btn go" data-u="tradewith" data-i="${id}">Offer a trade</button></div>` : ''}
         <div>${list.map(i => `<div class="holding"><div>${dot(i)}<b>${TILES[i].name}</b><small>${status(i)}</small></div>${propActs(i)}</div>`).join('') || '<p>No property yet.</p>'}</div>
         ${id === turn && !p.bot && list.length ? '<p>Own every area of a colour to build there. Build and sell evenly across the set.</p>' : ''}
-        ${!p.bot && !p.out && G.phase !== 'over' ? `<div class="acts"><button class="btn small" data-u="tobot" data-i="${id}">Let the computer play for ${esc(p.name)}</button></div>` : ''}</div>`;
+        ${!p.bot && !p.out && G.phase !== 'over' && !net?.guest ? `<div class="acts"><button class="btn small" data-u="tobot" data-i="${id}">Let the computer play for ${esc(p.name)}</button></div>` : ''}</div>`;
     });
   }
 
-  const canTrade = () => !busy && !G.trade && !G.auction && (G.debts.length > 0 || G.phase === 'roll' || G.phase === 'end');
-  let T = null;
+  const canTrade = () => !busy && yours() && !G.trade && !G.auction && (G.debts.length > 0 || G.phase === 'roll' || G.phase === 'end');
   function trade(to) {
     if (!canTrade()) return toast('Trade before you roll or before you end your turn.');
     const id = SB.actor(G), others = SB.alive(G).filter(p => p.id !== id);
@@ -603,24 +754,41 @@
     trade: () => trade(), tradewith: i => trade(i),
     tradeto(i) { if (i === T.to) return; T.to = i; T.get = { cash: 0, props: [], passes: 0 }; refresh(); },
     send() {
+      if (!T) return;
       const a = { t: 'offer', to: T.to, give: T.give, get: T.get }, no = SB.why(G, { ...a, p: SB.actor(G) });
       if (no) return toast(no);
       close(); go(a);
     },
     bust: () => ask('Go bankrupt?', 'You lose everything you own and leave the game.', 'Go bankrupt', 'bustyes'),
     bustyes() { close(); go({ t: 'bankrupt' }); },
-    tobot: i => ask('Hand over to the computer?', `The computer will play for ${esc(G.players[i].name)} for the rest of this game.`, 'Hand over', 'tobotyes', i),
-    tobotyes(i) { close(); if (busy) return toast('Wait for the move to finish.'); G.players[i].bot = G.players[i].handed = true; store.set('game', G); render(); next(); },
+    tobot: i => ask('Hand over to the computer?', `The computer will play for ${esc(G.players[i].name)} ${net ? 'until they take over again' : 'for the rest of this game'}.`, 'Hand over', 'tobotyes', i),
+    tobotyes(i) { if (dlg.open) close(); if (!net && busy) return toast('Wait for the move to finish.'); if (!A.players[i].bot && !A.players[i].out && A.phase !== 'over') amend(s => { s.players[i].bot = s.players[i].handed = true; }); },
+    takeback() { net.guest ? net.x.send({ t: 'back' }) : takeBack(net.me); },
     fast() { prefs.fast = !prefs.fast; store.set('prefs', prefs); drawTools(); toast(prefs.fast ? 'Fast speed' : 'Normal speed'); },
     mute() { prefs.mute = !prefs.mute; store.set('prefs', prefs); drawTools(); if (!prefs.mute) sfx.gain(); },
-    quit() { if (dlg.open) close(); setup(); },
-    again: () => open(SB.newGame({ players: G.players.map(({ name, token, color, bot, handed }) => ({ name, token, color, bot: bot && !handed })), opts: G.opts })),
+    quit() { if (dlg.open) close(); if (net) return leaveAsk(); setup(); },
+    leaveyes() { close(); leaveNet(); setup(); },
+    endall() { close(); store.set('room', null); leaveNet('The host ended the game.'); setup(); },
+    closeroom() { if (net.guest) store.set('joined', null); else store.set('room', null); leaveNet(net.guest ? undefined : 'The host closed the room.'); setup(); },
+    newroom() { if (!store.get('room', null)?.game) return newRoom(); keepOpts(); ask('Open a new room?', `This replaces your saved online game, room ${esc(store.get('room', {}).code)}.`, 'Open a new room', 'newroomyes'); },
+    newroomyes() { close(); newRoom(); },
+    tojoin: () => joinForm(), tosetup() { setHash(''); setup(); },
+    reopen: () => hostRoom(store.get('room', null)), rejoin: () => joinRoom(store.get('joined', null), true),
+    lobtoken(i) { net.guest ? net.x.send({ t: 'token' }) : net.x.token(i); },
+    lobdrop: i => net.x.drop(i),
+    lobbot: () => net.x.addBot(BOTNAMES.find(n => !net.room.seats.some(p => p.name === n))),
+    async copylink() { try { await navigator.clipboard.writeText(invite()); toast('Invite link copied'); } catch { show(() => dhead('Invite link') + `<div class="dbody"><p>Copy this link and send it to your friends:</p><input readonly class="copy" value="${esc(invite())}"></div>`); } },
+    tolobby() { halt(); net.x.toLobby(); },
+    again() {
+      if (net) return startOnline();
+      open(SB.newGame({ players: G.players.map(({ name, token, color, bot, handed }) => ({ name, token, color, bot: bot && !handed })), opts: G.opts }));
+    },
     skipend() {
       if (busy) return;
       clearTimeout(timer);
-      for (let k = 0; k < 20000 && G.phase !== 'over'; k++) G = SB.act(G, SB.bot(G)).s;
-      G.players.forEach((p, i) => { at[i] = p.pos; }); store.set('game', G.phase === 'over' ? null : G);
-      render(); if (G.phase === 'over') { sfx.win(); petals(); } else next();
+      let s = A;
+      for (let k = 0; k < 20000 && s.phase !== 'over'; k++) s = SB.act(s, SB.bot(s)).s;
+      commit(s); if (s.phase === 'over') { sfx.win(); petals(); }
     },
   };
   document.addEventListener('click', e => {
@@ -630,9 +798,18 @@
     else if (b.dataset.u) does[b.dataset.u](b.dataset.i ? +b.dataset.i : undefined);
   });
   $('panel').addEventListener('input', e => { if (e.target.id === 'stake') { stake = +e.target.value; $('stakeout').textContent = money(stake); } });
-  document.addEventListener('input', e => { if (e.target.dataset.name) { seats[+e.target.dataset.name].name = e.target.value; store.set('seats', seats); } });
+  document.addEventListener('input', e => { if (e.target.dataset.name) { seats[+e.target.dataset.name].name = e.target.value; store.set('seats', seats); }
+    if (e.target.id === 'hname') { net.x.name(0, e.target.value); store.set('me', SB.net.nameOf(e.target.value)); } });
+  document.addEventListener('change', e => { if (net && !net.guest && e.target.closest('#lobby .opts')) { keepOpts(); net.x.opts(opts); } });
   document.addEventListener('submit', e => {
-    e.preventDefault(); if (e.target.id !== 'form') return;
+    e.preventDefault();
+    if (e.target.id === 'joinform') {
+      const code = SB.net.codeOf($('jcode').value), name = SB.net.nameOf($('jname').value), old = store.get('joined', null);
+      if (code.length < 6) return joinForm(code, 'A room code has six letters and numbers.');
+      return joinRoom({ code, name, tok: old?.tok, key: old?.code === code ? old.key : SB.net.random(24) }, false);
+    }
+    if (e.target.id === 'lobby') { if (!net.guest && net.room.seats.length > 1) startOnline(); return; }
+    if (e.target.id !== 'form') return;
     keepOpts();
     open(SB.newGame({ opts, players: seats.map((p, i) => ({ name: p.name.trim() || `Player ${i + 1}`, bot: p.bot, token: TOKENS[p.tok].id, color: COLORS[i] })) }));
     store.set('game', G);
@@ -645,7 +822,17 @@
   new ResizeObserver(placePawns).observe($('board'));
 
   const hot = window.claude?.hot;
-  hot?.snapshot?.(() => ({ game: G }));
-  const boot = d => d?.game && d.game.phase !== 'over' ? open(SB.upgrade(d.game)) : setup();
+  hot?.snapshot?.(() => ({ game: net ? null : G }));
+  // An invite link, or a refresh in the middle of an online game, goes straight back to the room
+  function start() {
+    const code = hashCode(), joined = store.get('joined', null), room = store.get('room', null);
+    if (tab.get() === 'host' && room) return hostRoom(room);
+    if (code && joined?.code === code) return joinRoom(joined, true);
+    setup(); if (code) joinForm(code);
+  }
+  const boot = d => d?.game && d.game.phase !== 'over' ? open(SB.upgrade(d.game)) : start();
+  addEventListener('hashchange', () => { if (hashCode() && hashCode() !== net?.room.code) location.reload(); });
+  addEventListener('pagehide', () => net?.x && (net.guest ? net.x.drop() : net.x.leave()));
+  addEventListener('pageshow', e => { if (e.persisted && net) location.reload(); }); // back from the browser's memory, with dead links
   hot?.ready ? hot.ready(boot) : boot(hot?.data);
 }
